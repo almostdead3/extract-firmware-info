@@ -1,0 +1,210 @@
+name: Extract Google firmware info
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Direct link to Google OTA / factory image / firmware ZIP (e.g. https://dl.google.com/dl/android/aosp/....zip)"
+        required: true
+        type: string
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      FW_URL: ${{ inputs.url }}
+      WORK: ${{ github.workspace }}/work
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip e2fsprogs erofs-utils android-sdk-libsparse-utils python3
+          curl -fsSL -o pd.tgz https://github.com/ssut/payload-dumper-go/releases/download/1.2.2/payload-dumper-go_1.2.2_linux_amd64.tar.gz
+          mkdir pd && tar xzf pd.tgz -C pd
+          sudo install -m 755 "$(find pd -type f -name 'payload-dumper-go*' | head -n1)" /usr/local/bin/payload-dumper-go
+
+      - name: Download firmware
+        run: |
+          mkdir -p "$WORK"
+          curl -L --fail --retry 3 --retry-delay 5 -o "$WORK/firmware.zip" "$FW_URL"
+          ls -lh "$WORK/firmware.zip"
+          df -h .
+
+      - name: Extract build info
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, zipfile, shutil, glob
+
+          WORK = os.environ["WORK"]
+          PROPS_DIR = os.path.join(WORK, "props")
+          TMP = os.path.join(WORK, "tmp")
+          os.makedirs(PROPS_DIR, exist_ok=True)
+          os.makedirs(TMP, exist_ok=True)
+
+          PARTS = ["system", "vendor", "product", "system_ext", "odm"]
+          counter = [0]
+          metadata = {}
+
+          def sh(cmd, check=False):
+              print("+", cmd, flush=True)
+              return subprocess.run(cmd, shell=True, check=check)
+
+          def save_prop(src, label):
+              counter[0] += 1
+              dst = os.path.join(PROPS_DIR, "%02d_%s_build.prop" % (counter[0], label))
+              shutil.copy(src, dst)
+              print("  found", dst, flush=True)
+
+          def process_image(img, label):
+              raw = img
+              with open(img, "rb") as f:
+                  magic = f.read(4)
+              if magic == b"\x3a\xff\x26\xed":  # sparse image
+                  raw = img + ".raw"
+                  sh('simg2img "%s" "%s"' % (img, raw))
+                  os.remove(img)
+              mnt = os.path.join(TMP, "mnt_" + label)
+              os.makedirs(mnt, exist_ok=True)
+              found = []
+              if sh('sudo mount -o loop,ro "%s" "%s"' % (raw, mnt)).returncode == 0:
+                  r = subprocess.run('sudo find "%s" -maxdepth 3 -name build.prop' % mnt,
+                                     shell=True, capture_output=True, text=True)
+                  for p in r.stdout.split():
+                      tmp = os.path.join(TMP, "bp_" + label)
+                      sh('sudo cp "%s" "%s" && sudo chmod 644 "%s"' % (p, tmp, tmp))
+                      save_prop(tmp, label)
+                      found.append(p)
+                  sh('sudo umount "%s"' % mnt)
+              if not found:
+                  # fallback 1: erofs extract
+                  out = os.path.join(TMP, "erofs_" + label)
+                  sh('fsck.erofs --extract="%s" "%s"' % (out, raw))
+                  for p in glob.glob(out + "/**/build.prop", recursive=True):
+                      if p.count("/") - out.count("/") <= 4:
+                          save_prop(p, label); found.append(p)
+                  shutil.rmtree(out, ignore_errors=True)
+              if not found:
+                  # fallback 2: ext4 via debugfs
+                  for p in ["/build.prop", "/system/build.prop", "/etc/build.prop"]:
+                      tmp = os.path.join(TMP, "dbg_" + label)
+                      if os.path.exists(tmp):
+                          os.remove(tmp)
+                      sh('debugfs -R "dump %s %s" "%s"' % (p, tmp, raw))
+                      if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+                          save_prop(tmp, label); found.append(p)
+              if not found:
+                  print("  WARNING: no build.prop in", label)
+              os.remove(raw)
+
+          def read_metadata(text):
+              for line in text.splitlines():
+                  if "=" in line:
+                      k, v = line.split("=", 1)
+                      metadata[k.strip()] = v.strip()
+
+          def process_zip(path, depth=0):
+              print("== zip:", path, flush=True)
+              with zipfile.ZipFile(path) as z:
+                  names = z.namelist()
+                  if "META-INF/com/android/metadata" in names:
+                      read_metadata(z.read("META-INF/com/android/metadata").decode("utf-8", "ignore"))
+                  # plain build.prop files (old style OTA)
+                  for n in names:
+                      if n.endswith("build.prop") and n.count("/") <= 3:
+                          tmp = os.path.join(TMP, "zp_%d" % counter[0])
+                          with open(tmp, "wb") as f:
+                              f.write(z.read(n))
+                          save_prop(tmp, "zip")
+                  # full OTA payload
+                  if "payload.bin" in names:
+                      d = os.path.join(TMP, "payload_%d" % depth)
+                      os.makedirs(d, exist_ok=True)
+                      z.extract("payload.bin", d)
+                      out = os.path.join(d, "out")
+                      sh('payload-dumper-go -p %s -o "%s" "%s"' % (",".join(PARTS), out, os.path.join(d, "payload.bin")))
+                      os.remove(os.path.join(d, "payload.bin"))
+                      for part in PARTS:
+                          img = os.path.join(out, part + ".img")
+                          if os.path.exists(img):
+                              process_image(img, part)
+                      shutil.rmtree(d, ignore_errors=True)
+                  # nested zips (factory image: image-<device>-<build>.zip)
+                  nested = []
+                  for n in names:
+                      base = os.path.basename(n)
+                      if re.match(r"^image-.*\.zip$", base):
+                          nested.append(n)
+                      elif base in [p + ".img" for p in PARTS]:
+                          img = os.path.join(TMP, "x%d_%s" % (counter[0], base))
+                          with open(img, "wb") as f:
+                              shutil.copyfileobj(z.open(n), f)
+                          process_image(img, base[:-4])
+                  for n in nested:
+                      dst = os.path.join(TMP, "nested_%d.zip" % depth)
+                      with open(dst, "wb") as f:
+                          shutil.copyfileobj(z.open(n), f)
+                      process_zip(dst, depth + 1)
+                      os.remove(dst)
+
+          process_zip(os.path.join(WORK, "firmware.zip"))
+
+          # ---- merge props (first file wins) ----
+          allp = {}
+          for pf in sorted(glob.glob(PROPS_DIR + "/*.prop")):
+              for line in open(pf, errors="ignore"):
+                  line = line.strip()
+                  if line and not line.startswith("#") and "=" in line:
+                      k, v = line.split("=", 1)
+                      allp.setdefault(k.strip(), v.strip())
+
+          def pick(*keys):
+              for k in keys:
+                  if allp.get(k):
+                      return allp[k]
+              return ""
+
+          def prod(field):
+              keys = ["ro.product." + field]
+              keys += ["ro.product.%s.%s" % (p, field) for p in ("vendor", "product", "system", "odm", "system_ext")]
+              return pick(*keys)
+
+          fp = pick("ro.build.fingerprint", "ro.system.build.fingerprint",
+                    "ro.vendor.build.fingerprint", "ro.product.build.fingerprint",
+                    "ro.odm.build.fingerprint") or metadata.get("post-build", "")
+          result = {
+              "fingerprint": fp,
+              "model": prod("model"),
+              "manufacturer": prod("manufacturer"),
+              "brand": prod("brand"),
+              "product": prod("name"),
+              "device": prod("device") or metadata.get("pre-device", "").split(",")[0],
+          }
+          # fallback: derive brand/product/device from "brand/product/device:release/..."
+          m = re.match(r"^([^/]+)/([^/]+)/([^:]+):", fp)
+          if m:
+              result["brand"] = result["brand"] or m.group(1)
+              result["product"] = result["product"] or m.group(2)
+              result["device"] = result["device"] or m.group(3)
+
+          out_txt = os.path.join(WORK, "build_info.txt")
+          with open(out_txt, "w") as f:
+              for k in ("fingerprint", "model", "manufacturer", "brand", "product", "device"):
+                  f.write("%s=%s\n" % (k, result[k]))
+          print("\n===== build_info.txt =====")
+          print(open(out_txt).read())
+          if not fp:
+              print("WARNING: fingerprint not found (incremental OTA or unsupported format?)")
+          PY
+
+      - name: Show result
+        run: |
+          cat "$WORK/build_info.txt"
+          { echo '### Build info'; echo '```'; cat "$WORK/build_info.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-info
+          path: ${{ github.workspace }}/work/build_info.txt
+          if-no-files-found: error
